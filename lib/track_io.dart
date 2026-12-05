@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:latlong2/latlong.dart' hide Path;
 import 'package:path_provider/path_provider.dart';
 
@@ -17,7 +18,7 @@ class TrackStorage {
 
   Future<Directory> _trackDir() async {
     Directory parent;
-    if (Platform.isAndroid) {
+    if (!kIsWeb && Platform.isAndroid) {
       final ext = await getExternalStorageDirectory();
       parent = ext ?? await getApplicationDocumentsDirectory();
     } else {

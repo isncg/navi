@@ -3,6 +3,7 @@ import 'dart:developer' as dev;
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_device_compass/flutter_device_compass.dart';
@@ -15,6 +16,7 @@ import 'coord.dart';
 import 'painters.dart';
 import 'tiles.dart';
 import 'track_io.dart';
+import 'ui.dart';
 
 void main() {
   FlutterError.onError = (details) {
@@ -28,9 +30,11 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const MaterialApp(
+    return MaterialApp(
       title: 'Navi',
-      home: MapPage(),
+      debugShowCheckedModeBanner: false,
+      theme: buildNaviTheme(),
+      home: const MapPage(),
     );
   }
 }
@@ -46,6 +50,7 @@ class _MapPageState extends State<MapPage> {
   LatLng _center = const LatLng(39.9042, 116.4074);
   bool _located = false;
   bool _failed = false;
+  double? _accuracy;
   final _mapController = MapController();
   double _heading = -1;
   StreamSubscription<CompassEvent>? _compassSub;
@@ -121,11 +126,23 @@ class _MapPageState extends State<MapPage> {
   void initState() {
     super.initState();
     _trackStorage = TrackStorage(_distanceCalc, _log, () => mounted);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setSystemUIOverlayStyle(
+      const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.light,
+        statusBarBrightness: Brightness.dark,
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarIconBrightness: Brightness.light,
+        systemNavigationBarContrastEnforced: false,
+      ),
+    );
     _log('App started');
     _locate();
-    _trackStorage.loadSavedRecordings();
-    _trackStorage.checkAutoSaveRecovery();
+    if (!kIsWeb) {
+      _trackStorage.loadSavedRecordings();
+      _trackStorage.checkAutoSaveRecovery();
+    }
     _initCacheDir();
     _safetyTimer = Timer(const Duration(seconds: 20), () {
       if (mounted && !_located && !_failed) {
@@ -165,7 +182,9 @@ class _MapPageState extends State<MapPage> {
     var perm = await Geolocator.checkPermission();
     _log('Permission status: $perm');
     if (perm == LocationPermission.denied) {
-      perm = await Geolocator.requestPermission().timeout(const Duration(seconds: 10));
+      perm = await Geolocator.requestPermission().timeout(
+        const Duration(seconds: 10),
+      );
       _log('Permission after request: $perm');
       if (perm == LocationPermission.denied) {
         _log('Permission denied by user');
@@ -186,13 +205,17 @@ class _MapPageState extends State<MapPage> {
       final position = await Geolocator.getCurrentPosition(
         locationSettings: _locationSettings(),
       ).timeout(const Duration(seconds: 15));
-      _log('Position: ${position.latitude}, ${position.longitude} accuracy=${position.accuracy}m');
+      _log(
+        'Position: ${position.latitude}, ${position.longitude} accuracy=${position.accuracy}m',
+      );
       if (!mounted) return;
       setState(() {
         _center = LatLng(position.latitude, position.longitude);
+        _accuracy = position.accuracy;
         _located = true;
+        _failed = false;
       });
-      _mapController.move(_center, 18);
+      _moveMapWhenReady(_center, 18);
       _startLocationUpdates();
       _startCompass();
     } catch (e, st) {
@@ -202,16 +225,32 @@ class _MapPageState extends State<MapPage> {
     }
   }
 
+  void _moveMapWhenReady(LatLng target, double zoom) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      try {
+        _mapController.move(target, zoom);
+      } catch (_) {
+        // Map not mounted yet; initialCenter/initialZoom already place the view.
+      }
+    });
+  }
+
   void _startLocationUpdates() {
     _locSub?.cancel();
-    _locSub = Geolocator.getPositionStream(
-      locationSettings: _locationSettings(distanceFilter: 5, streaming: true),
-    ).listen((pos) {
-      if (!mounted || _recording) return;
-      setState(() {
-        _center = LatLng(pos.latitude, pos.longitude);
-      });
-    });
+    _locSub =
+        Geolocator.getPositionStream(
+          locationSettings: _locationSettings(
+            distanceFilter: 5,
+            streaming: true,
+          ),
+        ).listen((pos) {
+          if (!mounted || _recording) return;
+          setState(() {
+            _center = LatLng(pos.latitude, pos.longitude);
+            _accuracy = pos.accuracy;
+          });
+        });
   }
 
   void _startCompass() {
@@ -248,7 +287,8 @@ class _MapPageState extends State<MapPage> {
     _simTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted || !_debugSim) return;
       final lat = _simPos!.latitude;
-      final lng = _simPos!.longitude + 5.0 / (111320.0 * math.cos(lat * math.pi / 180));
+      final lng =
+          _simPos!.longitude + 5.0 / (111320.0 * math.cos(lat * math.pi / 180));
       _simPos = LatLng(lat, lng);
       if (_recording) {
         final now = DateTime.now();
@@ -256,7 +296,9 @@ class _MapPageState extends State<MapPage> {
         final d = _distanceCalc.as(LengthUnit.Meter, last.point, _simPos!);
         final total = last.totalDistance + d;
         setState(() {
-          _track.add(TrackPoint(_simPos!, now, total, segment: _currentSegment));
+          _track.add(
+            TrackPoint(_simPos!, now, total, segment: _currentSegment),
+          );
         });
       }
       setState(() {
@@ -274,8 +316,12 @@ class _MapPageState extends State<MapPage> {
     }
   }
 
-  LocationSettings _locationSettings({int distanceFilter = 0, bool streaming = false, bool foreground = false}) {
-    if (Platform.isAndroid) {
+  LocationSettings _locationSettings({
+    int distanceFilter = 0,
+    bool streaming = false,
+    bool foreground = false,
+  }) {
+    if (!kIsWeb && Platform.isAndroid) {
       return AndroidSettings(
         accuracy: LocationAccuracy.best,
         distanceFilter: distanceFilter,
@@ -308,35 +354,57 @@ class _MapPageState extends State<MapPage> {
       _track.add(TrackPoint(_center, now, 0));
       _startSimTimer();
     } else {
-      _posSub = Geolocator.getPositionStream(
-      locationSettings: _locationSettings(distanceFilter: 2, streaming: true, foreground: true),
-    ).listen((pos) {
-      if (!mounted) return;
-      try {
-        final p = LatLng(pos.latitude, pos.longitude);
-        if (_track.isEmpty) {
-          setState(() {
-            _track.add(TrackPoint(p, DateTime.now(), 0, segment: _currentSegment));
-          });
-          return;
-        }
-        final last = _track.last;
-        final d = _distanceCalc.as(LengthUnit.Meter, last.point, p);
-        final total = last.totalDistance + d;
-        final gap = pos.timestamp.difference(last.time);
-        if (gap.inSeconds > 10 || d > 1000) {
-          _currentSegment++;
-          _log('GPS gap detected, new segment $_currentSegment');
-        }
-        setState(() {
-          _track.add(TrackPoint(p, pos.timestamp, total, segment: _currentSegment));
-        });
-      } catch (e) {
-        _log('Stream position error', error: e);
-      }
-    }, onError: (e) {
-      _log('Stream error', error: e);
-    });
+      _posSub =
+          Geolocator.getPositionStream(
+            locationSettings: _locationSettings(
+              distanceFilter: 2,
+              streaming: true,
+              foreground: true,
+            ),
+          ).listen(
+            (pos) {
+              if (!mounted) return;
+              try {
+                final p = LatLng(pos.latitude, pos.longitude);
+                if (_track.isEmpty) {
+                  setState(() {
+                    _track.add(
+                      TrackPoint(
+                        p,
+                        DateTime.now(),
+                        0,
+                        segment: _currentSegment,
+                      ),
+                    );
+                  });
+                  return;
+                }
+                final last = _track.last;
+                final d = _distanceCalc.as(LengthUnit.Meter, last.point, p);
+                final total = last.totalDistance + d;
+                final gap = pos.timestamp.difference(last.time);
+                if (gap.inSeconds > 10 || d > 1000) {
+                  _currentSegment++;
+                  _log('GPS gap detected, new segment $_currentSegment');
+                }
+                setState(() {
+                  _track.add(
+                    TrackPoint(
+                      p,
+                      pos.timestamp,
+                      total,
+                      segment: _currentSegment,
+                    ),
+                  );
+                });
+              } catch (e) {
+                _log('Stream position error', error: e);
+              }
+            },
+            onError: (e) {
+              _log('Stream error', error: e);
+            },
+          );
     }
 
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -379,19 +447,35 @@ class _MapPageState extends State<MapPage> {
 
   Future<void> _startDownload() async {
     if (_downloading) return;
-    setState(() { _downloading = true; _downloadCancel = false; _downloadProgress = 0; _downloadTotal = 0; });
+    setState(() {
+      _downloading = true;
+      _downloadCancel = false;
+      _downloadProgress = 0;
+      _downloadTotal = 0;
+    });
     final center = _mapController.camera.center;
     final zoom = _mapController.camera.zoom.round();
     final (_, urlTemplate, subdomains, _) = tileSources[_tileSourceIndex];
     final gcjCenter = _forMap(center);
-    final allTasks = computeTileCoords(gcjCenter.latitude, gcjCenter.longitude, zoom, 1000.0);
+    final allTasks = computeTileCoords(
+      gcjCenter.latitude,
+      gcjCenter.longitude,
+      zoom,
+      1000.0,
+    );
     final tasks = <TileCoord>[];
     for (final t in allTasks) {
-      if (!File(tileCachePath(_cacheDir!, t.z, t.x, t.y)).existsSync()) tasks.add(t);
+      if (!File(tileCachePath(_cacheDir!, t.z, t.x, t.y)).existsSync()) {
+        tasks.add(t);
+      }
     }
     if (tasks.isEmpty) {
       _log('下载结束: 0/0 张 (全部已缓存)');
-      if (mounted) setState(() { _downloading = false; });
+      if (mounted) {
+        setState(() {
+          _downloading = false;
+        });
+      }
       return;
     }
     _downloadTotal = tasks.length;
@@ -399,20 +483,41 @@ class _MapPageState extends State<MapPage> {
     final retryList = <TileCoord>[];
     for (int i = 0; i < tasks.length; i++) {
       if (_downloadCancel) break;
-      final ok = await downloadTile(_cacheDir!, urlTemplate, subdomains, tasks[i].z, tasks[i].x, tasks[i].y);
-      if (!ok) { failed++; retryList.add(tasks[i]); }
+      final ok = await downloadTile(
+        _cacheDir!,
+        urlTemplate,
+        subdomains,
+        tasks[i].z,
+        tasks[i].x,
+        tasks[i].y,
+      );
+      if (!ok) {
+        failed++;
+        retryList.add(tasks[i]);
+      }
       if (mounted) setState(() => _downloadProgress = i + 1);
     }
     if (!_downloadCancel && retryList.isNotEmpty) {
       for (final t in retryList) {
         if (_downloadCancel) break;
-        final ok = await downloadTile(_cacheDir!, urlTemplate, subdomains, t.z, t.x, t.y);
+        final ok = await downloadTile(
+          _cacheDir!,
+          urlTemplate,
+          subdomains,
+          t.z,
+          t.x,
+          t.y,
+        );
         if (ok) failed--;
       }
     }
     final total = tasks.length;
     if (mounted) {
-      setState(() { _downloading = false; _downloadProgress = 0; _downloadTotal = 0; });
+      setState(() {
+        _downloading = false;
+        _downloadProgress = 0;
+        _downloadTotal = 0;
+      });
       _log('下载结束: ${total - failed}/$total 张 (失败 $failed 张)');
     }
   }
@@ -422,7 +527,10 @@ class _MapPageState extends State<MapPage> {
   Future<void> _loadRecording(SavedRecording rec) async {
     final pts = await _trackStorage.loadRecording(rec);
     if (mounted && pts.isNotEmpty) {
-      setState(() { _loadedTrack = pts; _loadedTrackName = rec.name; });
+      setState(() {
+        _loadedTrack = pts;
+        _loadedTrackName = rec.name;
+      });
       _log('Loaded track: ${rec.name}');
     }
   }
@@ -430,145 +538,168 @@ class _MapPageState extends State<MapPage> {
   Future<void> _deleteRecording(SavedRecording rec) async {
     await _trackStorage.deleteRecording(rec);
     if (_loadedTrackName == rec.name) {
-      setState(() { _loadedTrack = null; _loadedTrackName = null; });
+      setState(() {
+        _loadedTrack = null;
+        _loadedTrackName = null;
+      });
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final editing = (_waypointMode && _editingWaypointIndex >= 0) || _editingSavedSetIndex >= 0;
+    final editing =
+        (_waypointMode && _editingWaypointIndex >= 0) ||
+        _editingSavedSetIndex >= 0;
     return Stack(
       children: [
         PopScope(
           canPop: false,
           onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        final now = DateTime.now();
-        if (_lastBackPress != null &&
-            now.difference(_lastBackPress!) < const Duration(seconds: 3)) {
-          SystemNavigator.pop();
-          return;
-        }
-        _lastBackPress = now;
-        _exitTipTimer?.cancel();
-        setState(() => _showExitTip = true);
-        _exitTipTimer = Timer(const Duration(seconds: 2), () {
-          if (mounted) setState(() => _showExitTip = false);
-        });
-      },
-      child: Scaffold(
-      body: Stack(
-        children: [
-          if (_located || _failed)
-            FlutterMap(
-            mapController: _mapController,
-            options: MapOptions(
-              backgroundColor: Colors.black87,
-              initialCenter: _center,
-              initialZoom: _located ? 18 : (_failed ? 2 : 16),
-              crs: _usingGcj02 ? Gcj02Crs() : Epsg3857(),
-              interactionOptions: const InteractionOptions(
-                flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
-              ),
-              onTap: _eraserMode
-                  ? (tapPos, latlng) {
-                      _eraseMeasurement(latlng);
-                    }
-                  : null,
-              onMapEvent: (ev) {
-                if (ev is MapEventMoveEnd ||
-                    ev is MapEventFlingAnimationEnd ||
-                    ev is MapEventScrollWheelZoom) {
-                  setState(() => _cameraVersion++);
-                }
-              },
-            ),
-            children: [
-              if (_cartographicMode)
-                ColorFiltered(
-                  colorFilter: const ColorFilter.matrix(<double>[
-                    0.15, 0.45, 0.06, 0, 28,
-                    0.15, 0.45, 0.06, 0, 34,
-                    0.16, 0.48, 0.07, 0, 42,
-                    0,    0,    0,    1, 0,
-                  ]),
-                  child: _buildTileLayer(),
-                )
-              else
-                _buildTileLayer(),
-              if (_cartographicMode) _buildGridLayer(),
-              if (_located && !_recording) _buildLocationMarker(),
-              if (_track.length >= 2) _buildTrackPolyline(),
-              if (_track.length >= 2) MarkerLayer(markers: _buildTrackLabels()),
-              if (_loadedTrack != null && _loadedTrack!.length >= 2) ...[
-                _buildLoadedTrackPolyline(),
-                MarkerLayer(markers: _buildLoadedTrackLabels()),
-                if (_loadedTrack!.isNotEmpty) _buildLoadedTrackEndpoints(),
-              ],
-              if (_waypoints.length >= 2) _buildWaypointLines(),
-              if (_waypointMode && _waypoints.isNotEmpty) _buildWaypointPreview(),
-              if (_waypoints.length >= 2) MarkerLayer(markers: _buildWaypointLabels()),
-              if (_waypoints.isNotEmpty) _buildWaypointLayer(),
-              if (_measurements.isNotEmpty) _buildMeasurementPolyline(),
-              if (_measurements.isNotEmpty) MarkerLayer(markers: _buildMeasurementLabels()),
-              if (_measuring && _measureStart != null && _measureStart != _mapController.camera.center) ...[
-                _buildDrawArrowPolyline(),
-                MarkerLayer(markers: _buildDrawArrowLabels()),
-              ],
-              for (int s = 0; s < _savedWaypoints.length; s++) ...[
-                _buildSavedWaypointLines(s),
-                MarkerLayer(markers: _buildSavedWaypointLabels(s)),
-                _buildSavedWaypointLayer(s),
-              ],
-            ],
-          )
-          else
-            const SizedBox.expand(child: Center(child: CircularProgressIndicator())),
-              if (_recording || _waypointMode) _buildBottomBar(),
-          if (_downloading) _buildDownloadProgress(),
-          if (_loadedTrack != null) _buildLoadedTrackBar(),
-          if (_cartographicMode) _buildZoomLabel(),
-
-          if (_showLogs) _buildLogPanel(),
-          if (_measureMode || _waypointMode)
-            Stack(
+            if (didPop) return;
+            final now = DateTime.now();
+            if (_lastBackPress != null &&
+                now.difference(_lastBackPress!) < const Duration(seconds: 3)) {
+              SystemNavigator.pop();
+              return;
+            }
+            _lastBackPress = now;
+            _exitTipTimer?.cancel();
+            setState(() => _showExitTip = true);
+            _exitTipTimer = Timer(const Duration(seconds: 2), () {
+              if (mounted) setState(() => _showExitTip = false);
+            });
+          },
+          child: Scaffold(
+            backgroundColor: NaviColors.bg,
+            body: Stack(
               children: [
-                _buildCrosshair(),
-                Positioned(
-                  top: MediaQuery.of(context).size.height / 2 + 24,
-                  left: 0,
-                  right: 0,
-                  child: _buildCrosshairLabels(),
+                if (_located || _failed)
+                  FlutterMap(
+                    mapController: _mapController,
+                    options: MapOptions(
+                      backgroundColor: NaviColors.bg,
+                      initialCenter: _center,
+                      initialZoom: _located ? 18 : (_failed ? 2 : 16),
+                      crs: _usingGcj02 ? Gcj02Crs() : Epsg3857(),
+                      interactionOptions: const InteractionOptions(
+                        flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
+                      ),
+                      onTap: _eraserMode
+                          ? (tapPos, latlng) {
+                              _eraseMeasurement(latlng);
+                            }
+                          : null,
+                      onMapEvent: (ev) {
+                        if (ev is MapEventMoveEnd ||
+                            ev is MapEventFlingAnimationEnd ||
+                            ev is MapEventScrollWheelZoom) {
+                          setState(() => _cameraVersion++);
+                        }
+                      },
+                    ),
+                    children: [
+                      if (_cartographicMode)
+                        ColorFiltered(
+                          colorFilter: const ColorFilter.matrix(<double>[
+                            0.15,
+                            0.45,
+                            0.06,
+                            0,
+                            28,
+                            0.15,
+                            0.45,
+                            0.06,
+                            0,
+                            34,
+                            0.16,
+                            0.48,
+                            0.07,
+                            0,
+                            42,
+                            0,
+                            0,
+                            0,
+                            1,
+                            0,
+                          ]),
+                          child: _buildTileLayer(),
+                        )
+                      else
+                        _buildTileLayer(),
+                      if (_cartographicMode) _buildGridLayer(),
+                      if (_located && !_recording) _buildLocationMarker(),
+                      if (_track.length >= 2) _buildTrackPolyline(),
+                      if (_track.length >= 2)
+                        MarkerLayer(markers: _buildTrackLabels()),
+                      if (_loadedTrack != null &&
+                          _loadedTrack!.length >= 2) ...[
+                        _buildLoadedTrackPolyline(),
+                        MarkerLayer(markers: _buildLoadedTrackLabels()),
+                        if (_loadedTrack!.isNotEmpty)
+                          _buildLoadedTrackEndpoints(),
+                      ],
+                      if (_waypoints.length >= 2) _buildWaypointLines(),
+                      if (_waypointMode && _waypoints.isNotEmpty)
+                        _buildWaypointPreview(),
+                      if (_waypoints.length >= 2)
+                        MarkerLayer(markers: _buildWaypointLabels()),
+                      if (_waypoints.isNotEmpty) _buildWaypointLayer(),
+                      if (_measurements.isNotEmpty) _buildMeasurementPolyline(),
+                      if (_measurements.isNotEmpty)
+                        MarkerLayer(markers: _buildMeasurementLabels()),
+                      if (_measuring &&
+                          _measureStart != null &&
+                          _measureStart != _mapController.camera.center) ...[
+                        _buildDrawArrowPolyline(),
+                        MarkerLayer(markers: _buildDrawArrowLabels()),
+                      ],
+                      for (int s = 0; s < _savedWaypoints.length; s++) ...[
+                        _buildSavedWaypointLines(s),
+                        MarkerLayer(markers: _buildSavedWaypointLabels(s)),
+                        _buildSavedWaypointLayer(s),
+                      ],
+                    ],
+                  )
+                else
+                  _buildLoadingState(),
+                _buildTopBar(),
+                if (_measureMode || _waypointMode) ...[
+                  _buildCrosshair(),
+                  Positioned(
+                    top: MediaQuery.of(context).size.height / 2 + 26,
+                    left: 0,
+                    right: 0,
+                    child: _buildCrosshairLabels(),
+                  ),
+                ],
+                _buildRightControls(),
+                _buildBottomArea(),
+                if (_showLogs) _buildLogPanel(),
+                IgnorePointer(
+                  child: Center(
+                    child: AnimatedOpacity(
+                      opacity: _showExitTip ? 1 : 0,
+                      duration: const Duration(milliseconds: 250),
+                      child: const GlassPanel(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 20,
+                          vertical: 10,
+                        ),
+                        radius: 12,
+                        child: Text(
+                          '再按一次退出',
+                          style: TextStyle(color: Colors.white70, fontSize: 13),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               ],
-            ),
-          _buildLeftButtons(),
-          IgnorePointer(
-            child: Center(
-              child: AnimatedOpacity(
-                opacity: _showExitTip ? 0.85 : 0.0,
-                duration: const Duration(milliseconds: 300),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                  decoration: BoxDecoration(
-                    color: Colors.black87,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Text(
-                    '再按一次退出',
-                    style: TextStyle(color: Colors.white70, fontSize: 14),
-                  ),
-                ),
-              ),
             ),
           ),
-        ],
-      ),
-      floatingActionButton: _buildFabs(),
         ),
-      ),
-      if (editing) _buildWaypointEditPanel(),
-    ],
+        if (editing) _buildWaypointEditPanel(),
+      ],
     );
   }
 
@@ -577,88 +708,154 @@ class _MapPageState extends State<MapPage> {
     final wp = isSaved
         ? _savedWaypoints[_editingSavedSetIndex][_editingSavedIndex]
         : _waypoints[_editingWaypointIndex];
-    final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
-    final size = MediaQuery.of(context).size;
     if (_editController.text != wp.name) {
       _editController.text = wp.name;
     }
+    final p = wp.point;
+    final coords =
+        '${toDms(p.latitude, isLat: true)}   ${toDms(p.longitude, isLat: false)}';
+    final keyboardInset = MediaQuery.of(context).viewInsets.bottom;
 
     void close() => setState(() {
-          _editingWaypointIndex = -1;
-          _editingSavedSetIndex = -1;
-          _editingSavedIndex = -1;
-        });
+      _editingWaypointIndex = -1;
+      _editingSavedSetIndex = -1;
+      _editingSavedIndex = -1;
+    });
 
     return Positioned.fill(
       child: Stack(
         children: [
-          GestureDetector(onTap: close, behavior: HitTestBehavior.translucent),
+          GestureDetector(
+            onTap: close,
+            behavior: HitTestBehavior.opaque,
+            child: Container(color: const Color(0x66000000)),
+          ),
           Positioned(
-            top: isLandscape ? 0 : null,
-            bottom: isLandscape ? 0 : null,
-            right: isLandscape ? 0 : null,
-            left: isLandscape ? null : 0,
+            left: 16,
+            right: 16,
+            bottom: 16 + keyboardInset,
             child: SafeArea(
-              child: Container(
-                width: isLandscape ? size.width * 0.25 : size.width,
-                height: isLandscape ? size.height : size.height * 0.25,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.black87,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                margin: const EdgeInsets.all(12),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(isSaved ? '已保存路径点 ${_editingSavedIndex + 1}' : '路径点 ${_editingWaypointIndex + 1}',
-                          style: const TextStyle(color: Colors.white70, fontSize: 13)),
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: _editController,
-                        style: const TextStyle(color: Colors.white, fontSize: 13),
-                        decoration: const InputDecoration(
-                          hintText: '名称',
-                          hintStyle: TextStyle(color: Colors.white30),
-                          border: OutlineInputBorder(),
-                          contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          isDense: true,
+              top: false,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 480),
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+                    decoration: BoxDecoration(
+                      color: NaviColors.surface,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: NaviColors.divider),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x77000000),
+                          blurRadius: 24,
+                          offset: Offset(0, 10),
                         ),
-                        onChanged: (v) {
-                          final updated = wp.copyWith(name: v);
-                          if (isSaved) {
-                            _savedWaypoints[_editingSavedSetIndex][_editingSavedIndex] = updated;
-                          } else {
-                            _waypoints[_editingWaypointIndex] = updated;
-                          }
-                          setState(() {});
-                        },
-                      ),
-                      const SizedBox(height: 4),
-                      SizedBox(
-                        width: double.infinity,
-                        height: 32,
-                        child: ElevatedButton(
-                          onPressed: _waypointMode
-                              ? () => setState(() {
-                                    final moved = wp.copyWith(point: _mapController.camera.center);
+                      ],
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 36,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: Colors.white24,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    isSaved
+                                        ? '已保存路径点 ${_editingSavedIndex + 1}'
+                                        : '路径点 ${_editingWaypointIndex + 1}',
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    coords,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      color: NaviColors.textDim,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '关闭',
+                              icon: const Icon(Icons.close_rounded, size: 20),
+                              onPressed: close,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: _editController,
+                          autofocus: true,
+                          style: const TextStyle(fontSize: 14),
+                          decoration: const InputDecoration(
+                            hintText: '输入路径点名称',
+                          ),
+                          onChanged: (v) {
+                            final updated = wp.copyWith(name: v);
+                            if (isSaved) {
+                              _savedWaypoints[_editingSavedSetIndex][_editingSavedIndex] =
+                                  updated;
+                            } else {
+                              _waypoints[_editingWaypointIndex] = updated;
+                            }
+                            setState(() {});
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            if (_waypointMode) ...[
+                              Expanded(
+                                child: FilledButton.icon(
+                                  onPressed: () => setState(() {
+                                    final moved = wp.copyWith(
+                                      point: _mapController.camera.center,
+                                    );
                                     if (isSaved) {
-                                      _savedWaypoints[_editingSavedSetIndex][_editingSavedIndex] = moved;
+                                      _savedWaypoints[_editingSavedSetIndex][_editingSavedIndex] =
+                                          moved;
                                     } else {
                                       _waypoints[_editingWaypointIndex] = moved;
                                     }
-                                  })
-                              : null,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.blue,
-                            padding: EdgeInsets.zero,
-                          ),
-                          child: const Text('十字准星定位', style: TextStyle(fontSize: 12)),
+                                  }),
+                                  icon: const Icon(
+                                    Icons.gps_fixed_rounded,
+                                    size: 17,
+                                  ),
+                                  label: const Text('移到十字准星'),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                            ],
+                            Expanded(
+                              child: OutlinedButton(
+                                onPressed: close,
+                                child: const Text('完成'),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -669,24 +866,241 @@ class _MapPageState extends State<MapPage> {
     );
   }
 
-  Widget _buildZoomLabel() {
+  LatLng get _mapCenter {
+    try {
+      return _mapController.camera.center;
+    } catch (_) {
+      return _center;
+    }
+  }
+
+  double get _mapZoom {
+    try {
+      return _mapController.camera.zoom;
+    } catch (_) {
+      return _located ? 18 : 2;
+    }
+  }
+
+  String _fmtLatLng(LatLng p) =>
+      '${p.latitude.toStringAsFixed(5)}, ${p.longitude.toStringAsFixed(5)}';
+
+  Widget _buildLoadingState() {
+    return Container(
+      color: NaviColors.bg,
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 58,
+              height: 58,
+              decoration: BoxDecoration(
+                color: NaviColors.primarySoft,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: NaviColors.primary.withValues(alpha: 0.35),
+                ),
+              ),
+              child: const Icon(
+                Icons.explore_rounded,
+                size: 30,
+                color: NaviColors.primary,
+              ),
+            ),
+            const SizedBox(height: 18),
+            const Text(
+              'Navi',
+              style: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.4,
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              '正在获取卫星定位…',
+              style: TextStyle(fontSize: 12, color: NaviColors.textDim),
+            ),
+            const SizedBox(height: 22),
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar() {
     return Positioned(
       top: 0,
+      left: 0,
       right: 0,
       child: SafeArea(
-        child: Container(
-          margin: const EdgeInsets.all(12),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-          decoration: BoxDecoration(
-            color: Colors.black54,
-            borderRadius: BorderRadius.circular(6),
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 400),
+                        child: _buildLocationPill(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  MapIconButton(
+                    icon: Icons.tune_rounded,
+                    tooltip: '工具',
+                    size: 48,
+                    iconSize: 21,
+                    onPressed: _showToolsSheet,
+                  ),
+                  const SizedBox(width: 8),
+                  MapIconButton(
+                    icon: Icons.layers_outlined,
+                    tooltip: '图层与离线地图',
+                    size: 48,
+                    iconSize: 21,
+                    onPressed: _showLayersSheet,
+                  ),
+                ],
+              ),
+              if (_loadedTrack != null) ...[
+                const SizedBox(height: 8),
+                _buildLoadedTrackBar(),
+              ],
+              if (_downloading) ...[
+                const SizedBox(height: 8),
+                _buildDownloadProgress(),
+              ],
+            ],
           ),
-          child: Text(
-            'Z${_mapController.camera.zoom.toStringAsFixed(1)}',
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 12,
-              fontFamily: 'monospace',
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLocationPill() {
+    final loc = _mapCenter;
+    final tint = _located
+        ? NaviColors.primary
+        : (_failed ? NaviColors.danger : NaviColors.primary);
+    final title = _located ? _fmtLatLng(loc) : '等待定位信号';
+    final status = !_located
+        ? (_failed ? '定位不可用 · 点按重试' : '正在获取位置…')
+        : '${tileSources[_tileSourceIndex].$1}'
+              '${_accuracy != null ? ' · ±${_accuracy!.toStringAsFixed(0)}m' : ''}';
+    final leadIcon = _located
+        ? Icons.location_on_rounded
+        : (_failed
+              ? Icons.location_off_rounded
+              : Icons.location_searching_rounded);
+
+    return Container(
+      decoration: BoxDecoration(
+        color: NaviColors.card,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: NaviColors.divider),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x55000000),
+            blurRadius: 16,
+            offset: Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(16),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: _recording ? null : _locate,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            child: IntrinsicWidth(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: tint.withValues(alpha: 0.16),
+                    ),
+                    child: Icon(leadIcon, size: 17, color: tint),
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 0.1,
+                            color: _located
+                                ? NaviColors.text
+                                : NaviColors.textDim,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          status,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            color: NaviColors.textDim,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_located && _accuracy != null)
+                    Container(
+                      margin: const EdgeInsets.only(left: 6),
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: NaviColors.success,
+                        shape: BoxShape.circle,
+                        boxShadow: [
+                          BoxShadow(
+                            color: NaviColors.success.withValues(alpha: 0.5),
+                            blurRadius: 6,
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (_recording)
+                    Container(
+                      margin: const EdgeInsets.only(left: 8),
+                      width: 7,
+                      height: 7,
+                      decoration: const BoxDecoration(
+                        color: NaviColors.danger,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
@@ -694,64 +1108,729 @@ class _MapPageState extends State<MapPage> {
     );
   }
 
-  Widget _buildBottomBar() {
-    final parts = <Widget>[];
-    if (_recording) {
-      final dist = _track.isNotEmpty ? _track.last.totalDistance : 0.0;
-      parts.add(Container(
-        width: 10,
-        height: 10,
-        decoration: const BoxDecoration(color: Colors.red, shape: BoxShape.circle),
-      ));
-      parts.add(const SizedBox(width: 8));
-      parts.add(Text(
-        '${fmtDuration(_elapsedSeconds)}  ${fmtDistance(dist)}',
-        style: const TextStyle(color: Colors.white, fontSize: 13, fontFamily: 'monospace'),
-      ));
-    }
-    if (_recording && _waypointMode) {
-      parts.add(const SizedBox(width: 24));
-      parts.add(Container(width: 1, height: 16, color: Colors.white24));
-      parts.add(const SizedBox(width: 24));
-    }
-    if (_waypointMode) {
-      final totalDist = _waypointTotalDistance();
-      parts.add(Text(
-        '${_waypoints.length}点  ${fmtDistance(totalDist)}',
-        style: const TextStyle(color: Colors.white70, fontSize: 13, fontFamily: 'monospace'),
-      ));
+  Widget _buildRightControls() {
+    if (!_located && !_failed) return const SizedBox.shrink();
+    // Short (landscape phone) layouts rely on pinch-zoom instead.
+    if (MediaQuery.of(context).size.height < 560) {
+      return const SizedBox.shrink();
     }
     return Positioned(
-      bottom: 12,
-      left: 0,
-      right: 0,
-      child: IgnorePointer(
-        child: Center(
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-            decoration: BoxDecoration(
-              color: Colors.black87,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Row(
+      top: 0,
+      bottom: 190,
+      right: 12,
+      child: SafeArea(
+        child: Align(
+          alignment: Alignment.centerRight,
+          child: GlassPanel(
+            padding: EdgeInsets.zero,
+            radius: 14,
+            child: Column(
               mainAxisSize: MainAxisSize.min,
-              children: parts,
+              children: [
+                _zoomButton(
+                  Icons.add_rounded,
+                  '放大',
+                  _mapZoom >= 19 ? null : () => _zoomBy(1),
+                ),
+                Container(width: 22, height: 1, color: NaviColors.divider),
+                _zoomButton(
+                  Icons.remove_rounded,
+                  '缩小',
+                  _mapZoom <= 2 ? null : () => _zoomBy(-1),
+                ),
+              ],
             ),
           ),
         ),
       ),
     );
+  }
+
+  Widget _zoomButton(IconData icon, String tip, VoidCallback? onTap) {
+    return Tooltip(
+      message: tip,
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: SizedBox(
+            width: 42,
+            height: 42,
+            child: Icon(
+              icon,
+              size: 20,
+              color: onTap == null ? NaviColors.textFaint : NaviColors.text,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _zoomBy(double delta) {
+    try {
+      final cam = _mapController.camera;
+      _mapController.move(cam.center, (cam.zoom + delta).clamp(2.0, 19.0));
+      setState(() => _cameraVersion++);
+    } catch (_) {}
+  }
+
+  void _onLocateTap() {
+    if (!_located) {
+      _locate();
+      return;
+    }
+    final target = (_recording && _track.isNotEmpty)
+        ? _track.last.point
+        : _center;
+    _moveMapWhenReady(target, math.max(_mapZoom, 16));
+    setState(() => _cameraVersion++);
+  }
+
+  Widget _buildBottomArea() {
+    return Positioned(
+      left: 12,
+      right: 12,
+      bottom: 0,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [_buildScaleBar(), const Spacer(), _buildLocateFab()],
+              ),
+              const SizedBox(height: 10),
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, animation) {
+                      return FadeTransition(
+                        opacity: animation,
+                        child: SlideTransition(
+                          position: Tween<Offset>(
+                            begin: const Offset(0, 0.08),
+                            end: Offset.zero,
+                          ).animate(animation),
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: _buildActivePanel(),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActivePanel() {
+    if (_recording) return _buildRecordingPanel();
+    if (_waypointMode) return _buildWaypointPanel();
+    if (_measureMode) return _buildMeasurePanel();
+    return _buildDefaultBar();
+  }
+
+  Widget _buildDefaultBar() {
+    return GlassPanel(
+      padding: const EdgeInsets.all(6),
+      radius: 20,
+      child: Row(
+        children: [
+          _BottomNavItem(
+            icon: Icons.fiber_manual_record_rounded,
+            label: '记录',
+            color: NaviColors.danger,
+            labelColor: NaviColors.text,
+            onTap: _toggleRecording,
+          ),
+          _BottomNavItem(
+            icon: Icons.straighten_rounded,
+            label: '测量',
+            onTap: () => setState(() {
+              _measureMode = true;
+              _waypointMode = false;
+              _eraserMode = false;
+              _measuring = false;
+              _measureStart = null;
+            }),
+          ),
+          _BottomNavItem(
+            icon: Icons.add_location_alt_outlined,
+            label: '标点',
+            onTap: () => setState(() {
+              _waypointMode = true;
+              _measureMode = false;
+              _eraserMode = false;
+              _measuring = false;
+              _measureStart = null;
+            }),
+          ),
+          _BottomNavItem(
+            icon: Icons.route_rounded,
+            label: '轨迹',
+            color: _loadedTrack != null ? NaviColors.load : null,
+            onTap: _showSavedTracksSheet,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRecordingPanel() {
+    final dist = _track.isNotEmpty ? _track.last.totalDistance : 0.0;
+    return GlassPanel(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      radius: 20,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  color: NaviColors.danger,
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: NaviColors.danger.withValues(alpha: 0.6),
+                      blurRadius: 7,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                '正在记录',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+              const Spacer(),
+              Text(
+                '${_track.length} 点',
+                style: const TextStyle(fontSize: 11, color: NaviColors.textDim),
+              ),
+              const SizedBox(width: 4),
+              MapIconButton(
+                icon: Icons.route_rounded,
+                tooltip: '路线标点',
+                size: 34,
+                iconSize: 17,
+                active: _waypointMode,
+                onPressed: _toggleQuickWaypoint,
+              ),
+              const SizedBox(width: 6),
+              MapIconButton(
+                icon: Icons.straighten_rounded,
+                tooltip: '距离测量',
+                size: 34,
+                iconSize: 17,
+                active: _measureMode,
+                onPressed: _toggleQuickMeasure,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: StatValue(
+                  label: '时长',
+                  value: fmtDuration(_elapsedSeconds),
+                  large: true,
+                ),
+              ),
+              Container(width: 1, height: 34, color: NaviColors.divider),
+              const SizedBox(width: 16),
+              Expanded(
+                child: StatValue(
+                  label: '距离',
+                  value: fmtDistance(dist),
+                  large: true,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (_waypointMode || _measureMode) _buildRecordingQuickActions(),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            height: 44,
+            child: FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: NaviColors.danger,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: _toggleRecording,
+              icon: const Icon(Icons.stop_rounded, size: 20),
+              label: const Text('停止并保存'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _toggleQuickWaypoint() => setState(() {
+    _waypointMode = !_waypointMode;
+    if (_waypointMode) {
+      _measureMode = false;
+      _measuring = false;
+      _measureStart = null;
+      _eraserMode = false;
+    } else {
+      _editingWaypointIndex = -1;
+    }
+  });
+
+  void _toggleQuickMeasure() => setState(() {
+    _measureMode = !_measureMode;
+    if (_measureMode) {
+      _waypointMode = false;
+      _editingWaypointIndex = -1;
+    } else {
+      _measuring = false;
+      _measureStart = null;
+      _eraserMode = false;
+    }
+  });
+
+  Widget _buildRecordingQuickActions() {
+    if (_waypointMode) {
+      return Row(
+        children: [
+          Expanded(
+            child: SizedBox(
+              height: 38,
+              child: FilledButton.icon(
+                onPressed: () => setState(
+                  () => _waypoints.add(Waypoint(_mapController.camera.center)),
+                ),
+                icon: const Icon(Icons.add_location_alt_rounded, size: 17),
+                label: const Text('添加标点'),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          MapIconButton(
+            icon: Icons.undo_rounded,
+            tooltip: '撤销上一个点',
+            size: 38,
+            iconSize: 18,
+            onPressed: _waypoints.isEmpty
+                ? null
+                : () => setState(() => _waypoints.removeLast()),
+          ),
+          const SizedBox(width: 8),
+          MapIconButton(
+            icon: Icons.save_rounded,
+            tooltip: '保存当前路径',
+            size: 38,
+            iconSize: 18,
+            onPressed: _waypoints.length < 2
+                ? null
+                : () => setState(() {
+                    _savedWaypoints.add(List.from(_waypoints));
+                    _waypoints.clear();
+                  }),
+          ),
+        ],
+      );
+    }
+    if (_measureMode) {
+      return Row(
+        children: [
+          Expanded(
+            child: SizedBox(
+              height: 38,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: NaviColors.warn,
+                  foregroundColor: const Color(0xFF1A1200),
+                ),
+                onPressed: _toggleDrawing,
+                icon: Icon(
+                  _measuring ? Icons.check_rounded : Icons.draw_rounded,
+                  size: 17,
+                ),
+                label: Text(_measuring ? '结束绘制' : '绘制线段'),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          MapIconButton(
+            icon: Icons.auto_fix_high_rounded,
+            tooltip: '擦除线段',
+            size: 38,
+            iconSize: 18,
+            active: _eraserMode,
+            onPressed: () => setState(() => _eraserMode = !_eraserMode),
+          ),
+          const SizedBox(width: 8),
+          MapIconButton(
+            icon: Icons.delete_sweep_rounded,
+            tooltip: '清空全部',
+            size: 38,
+            iconSize: 18,
+            onPressed: _measurements.isEmpty
+                ? null
+                : () => setState(() {
+                    _measurements.clear();
+                    _measuring = false;
+                    _measureStart = null;
+                    _eraserMode = false;
+                  }),
+          ),
+        ],
+      );
+    }
+    return const SizedBox.shrink();
+  }
+
+  Widget _buildWaypointPanel() {
+    return GlassPanel(
+      padding: const EdgeInsets.fromLTRB(16, 12, 12, 14),
+      radius: 20,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  color: NaviColors.primarySoft,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.route_rounded,
+                  size: 16,
+                  color: NaviColors.primary,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '路线标点',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${_waypoints.length} 个点 · ${fmtDistance(_waypointTotalDistance())}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: NaviColors.textDim,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: '退出标点',
+                icon: const Icon(Icons.close_rounded, size: 20),
+                onPressed: _exitWaypointMode,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 44,
+                  child: FilledButton.icon(
+                    onPressed: () => setState(
+                      () => _waypoints.add(
+                        Waypoint(_mapController.camera.center),
+                      ),
+                    ),
+                    icon: const Icon(Icons.add_location_alt_rounded, size: 19),
+                    label: const Text('添加标点'),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              MapIconButton(
+                icon: Icons.undo_rounded,
+                tooltip: '撤销上一个点',
+                onPressed: _waypoints.isEmpty
+                    ? null
+                    : () => setState(() => _waypoints.removeLast()),
+              ),
+              const SizedBox(width: 8),
+              MapIconButton(
+                icon: Icons.save_rounded,
+                tooltip: '保存当前路径',
+                active: false,
+                onPressed: _waypoints.length < 2
+                    ? null
+                    : () => setState(() {
+                        _editingWaypointIndex = -1;
+                        _savedWaypoints.add(List.from(_waypoints));
+                        _waypoints.clear();
+                      }),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _exitWaypointMode() => setState(() {
+    _waypointMode = false;
+    _editingWaypointIndex = -1;
+    _waypoints.clear();
+  });
+
+  double get _measureTotal {
+    double total = 0;
+    for (final m in _measurements) {
+      total += _distanceCalc.as(LengthUnit.Meter, m.from, m.to);
+    }
+    return total;
+  }
+
+  Widget _buildMeasurePanel() {
+    return GlassPanel(
+      padding: const EdgeInsets.fromLTRB(16, 12, 12, 14),
+      radius: 20,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  color: NaviColors.warnSoft,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.straighten_rounded,
+                  size: 16,
+                  color: NaviColors.warn,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '距离测量',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${_measurements.length} 条 · ${fmtDistance(_measureTotal)}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: NaviColors.textDim,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: '退出测量',
+                icon: const Icon(Icons.close_rounded, size: 20),
+                onPressed: _exitMeasureMode,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 44,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: NaviColors.warn,
+                      foregroundColor: const Color(0xFF1A1200),
+                    ),
+                    onPressed: _toggleDrawing,
+                    icon: Icon(
+                      _measuring ? Icons.check_rounded : Icons.draw_rounded,
+                      size: 19,
+                    ),
+                    label: Text(_measuring ? '结束绘制' : '绘制线段'),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              MapIconButton(
+                icon: Icons.auto_fix_high_rounded,
+                tooltip: '擦除线段',
+                active: _eraserMode,
+                onPressed: () => setState(() => _eraserMode = !_eraserMode),
+              ),
+              const SizedBox(width: 8),
+              MapIconButton(
+                icon: Icons.delete_sweep_rounded,
+                tooltip: '清空全部',
+                onPressed: _measurements.isEmpty
+                    ? null
+                    : () => setState(() {
+                        _measurements.clear();
+                        _measuring = false;
+                        _measureStart = null;
+                        _eraserMode = false;
+                      }),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _toggleDrawing() {
+    setState(() {
+      if (_measuring) {
+        final center = _mapController.camera.center;
+        if (_measureStart != center) {
+          _measurements.add(Measurement(_measureStart!, center));
+        }
+        _measuring = false;
+        _measureStart = null;
+      } else {
+        _measuring = true;
+        _eraserMode = false;
+        _measureStart = _mapController.camera.center;
+      }
+    });
+  }
+
+  void _exitMeasureMode() => setState(() {
+    _measureMode = false;
+    _eraserMode = false;
+    _measuring = false;
+    _measureStart = null;
+  });
+
+  Widget _buildLocateFab() {
+    final busy = !_located && !_failed;
+    final error = _failed && !_located;
+    return Tooltip(
+      message: error ? '重新定位' : '回到当前位置',
+      child: Container(
+        width: 52,
+        height: 52,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: error ? NaviColors.surfaceAlt : NaviColors.primary,
+          border: Border.all(color: Colors.white24),
+          boxShadow: const [
+            BoxShadow(
+              color: Color(0x66000000),
+              blurRadius: 16,
+              offset: Offset(0, 6),
+            ),
+          ],
+        ),
+        child: Material(
+          color: Colors.transparent,
+          shape: const CircleBorder(),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: _onLocateTap,
+            child: Center(
+              child: busy
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(
+                      Icons.my_location_rounded,
+                      size: 23,
+                      color: Colors.white,
+                    ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildScaleBar() {
+    final lat = _mapCenter.latitude;
+    final mPerPx =
+        156543.03392 * math.cos(lat * math.pi / 180) / math.pow(2.0, _mapZoom);
+    const targetPx = 64.0;
+    const steps = <double>[
+      1,
+      2,
+      5,
+      10,
+      20,
+      50,
+      100,
+      200,
+      500,
+      1000,
+      2000,
+      5000,
+      10000,
+      20000,
+      50000,
+      100000,
+      200000,
+      500000,
+      1000000,
+    ];
+    double meters = steps.first;
+    for (final s in steps) {
+      if (s <= mPerPx * targetPx) meters = s;
+    }
+    final label = meters >= 1000
+        ? '${(meters / 1000).toStringAsFixed(meters >= 10000 ? 0 : 1)} km'
+        : '${meters.toStringAsFixed(0)} m';
+    return ScaleBar(label: label, width: (meters / mPerPx).clamp(26.0, 90.0));
   }
 
   Widget _buildTrackPolyline() {
     final simplified = _simplifyTrack(_track);
+    final points = simplified.map((t) => t.point).toList();
     return PolylineLayer(
       polylines: [
         Polyline(
-          points: simplified.map((t) => t.point).toList(),
-          color: Colors.yellowAccent,
-          strokeWidth: 3,
+          points: points,
+          color: const Color(0x99000000),
+          strokeWidth: 8,
         ),
+        Polyline(points: points, color: NaviColors.track, strokeWidth: 4.5),
       ],
     );
   }
@@ -779,22 +1858,26 @@ class _MapPageState extends State<MapPage> {
       final d = pts[i].totalDistance - pts[prevIdx].totalDistance;
       final td = t.time.difference(pts[prevIdx].time);
       if (i == 0 || (d >= 100 || td.inSeconds >= 30 || i == pts.length - 1)) {
-        if (prevLabelPoint != null && _screenDistance(prevLabelPoint, t.point) < 80 && i != pts.length - 1) {
+        if (prevLabelPoint != null &&
+            _screenDistance(prevLabelPoint, t.point) < 80 &&
+            i != pts.length - 1) {
           prevIdx = i;
           continue;
         }
         final dur = fmtTime(t.time);
         final dist = fmtDistance(t.totalDistance);
-        labels.add(Marker(
-          point: t.point,
-          width: 140,
-          height: 16,
-          child: strokeText(
-            '$dur  $dist',
-            fill: Colors.yellowAccent,
-            fontSize: 10,
+        labels.add(
+          Marker(
+            point: t.point,
+            width: 140,
+            height: 16,
+            child: strokeText(
+              '$dur  $dist',
+              fill: Colors.yellowAccent,
+              fontSize: 10,
+            ),
           ),
-        ));
+        );
         prevIdx = i;
         prevLabelPoint = t.point;
       }
@@ -802,220 +1885,6 @@ class _MapPageState extends State<MapPage> {
     return labels;
   }
 
-  Widget _buildFabs() {
-    if (!_located && !_failed) {
-      final children = <Widget>[
-        FloatingActionButton.extended(
-          onPressed: null,
-          icon: const Icon(Icons.location_searching),
-          label: const Text('定位中...'),
-        ),
-      ];
-      return Column(mainAxisSize: MainAxisSize.min, children: _addSpacing(children, false));
-    }
-
-    final buttons = <Widget>[];
-    if (_waypointMode) {
-      if (_savedWaypoints.isNotEmpty) {
-        buttons.add(FloatingActionButton.small(
-          heroTag: 'clearSaved',
-          onPressed: () => setState(() {
-            _editingSavedSetIndex = -1;
-            _editingSavedIndex = -1;
-            _savedWaypoints.clear();
-          }),
-          backgroundColor: Colors.red.shade800,
-          child: const Icon(Icons.layers_clear),
-        ));
-      }
-      if (_waypoints.isNotEmpty) {
-        buttons.add(FloatingActionButton.small(
-          heroTag: 'undoWaypoint',
-          onPressed: () => setState(() => _waypoints.removeLast()),
-          child: const Icon(Icons.undo),
-        ));
-      }
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'addWaypoint',
-          onPressed: () => setState(() => _waypoints.add(Waypoint(_mapController.camera.center))),
-        backgroundColor: Colors.orange,
-        child: const Icon(Icons.add_location),
-      ));
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'saveWaypoints',
-        onPressed: _waypoints.length >= 2
-            ? () => setState(() {
-                  _editingWaypointIndex = -1;
-                  _savedWaypoints.add(List.from(_waypoints));
-                  _waypoints.clear();
-                })
-            : null,
-        backgroundColor: _waypoints.length >= 2 ? Colors.green : null,
-        child: const Icon(Icons.save),
-      ));
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'waypoint',
-        onPressed: () {
-          setState(() {
-            _waypointMode = !_waypointMode;
-            if (!_waypointMode) { _editingWaypointIndex = -1; _waypoints.clear(); }
-          });
-        },
-        backgroundColor: _waypointMode ? Colors.red : null,
-        child: Icon(_waypointMode ? Icons.close : Icons.route),
-      ));
-    } else if (_measureMode) {
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'drawArrow',
-        onPressed: () => setState(() {
-          if (_measuring) {
-            final center = _mapController.camera.center;
-            if (_measureStart != center) {
-              _measurements.add(Measurement(_measureStart!, center));
-            }
-            _measuring = false;
-            _measureStart = null;
-          } else {
-            _measuring = true;
-            _measureStart = _mapController.camera.center;
-          }
-        }),
-        backgroundColor: _measuring ? Colors.orange : null,
-        child: Icon(_measuring ? Icons.check : Icons.draw),
-      ));
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'eraser',
-        onPressed: () => setState(() => _eraserMode = !_eraserMode),
-        backgroundColor: _eraserMode ? Colors.red : null,
-        child: const Icon(Icons.auto_fix_high),
-      ));
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'measure',
-        onPressed: () => setState(() {
-          _measureMode = !_measureMode;
-          _eraserMode = false;
-          _measuring = false;
-          _measureStart = null;
-        }),
-        backgroundColor: _measureMode ? Colors.red : null,
-        child: Icon(_measureMode ? Icons.close : Icons.straighten),
-      ));
-    } else {
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'record',
-        onPressed: _toggleRecording,
-        backgroundColor: _recording ? Colors.red : null,
-        child: Icon(_recording ? Icons.stop : Icons.fiber_manual_record),
-      ));
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'locate',
-        onPressed: () { if (!_recording) _locate(); },
-        child: const Icon(Icons.my_location),
-      ));
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'waypoint',
-        onPressed: () {
-          setState(() {
-            _waypointMode = !_waypointMode;
-            if (!_waypointMode) { _editingWaypointIndex = -1; _waypoints.clear(); }
-          });
-        },
-        backgroundColor: _waypointMode ? Colors.orange : null,
-        child: const Icon(Icons.route),
-      ));
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'measure',
-        onPressed: () => setState(() {
-          _measureMode = !_measureMode;
-          _eraserMode = false;
-          _measuring = false;
-          _measureStart = null;
-        }),
-        backgroundColor: _measureMode ? Colors.yellow.shade700 : null,
-        child: const Icon(Icons.straighten),
-      ));
-      buttons.add(FloatingActionButton.small(
-        heroTag: 'saved',
-        onPressed: _showSavedTracksDialog,
-        child: const Icon(Icons.folder_open),
-      ));
-    }
-    final spaced = _addSpacing(buttons, false);
-    return Column(mainAxisSize: MainAxisSize.min, children: spaced);
-  }
-
-  Widget _buildLeftButtons() {
-    final buttons = <Widget>[
-      FloatingActionButton.small(
-        heroTag: 'cartographic',
-        onPressed: () => setState(() {
-          _cartographicMode = !_cartographicMode;
-          if (_cartographicMode && _gridOrigin == null && _located) _gridOrigin = _center;
-        }),
-        backgroundColor: _cartographicMode ? Colors.blueGrey : null,
-        child: const Icon(Icons.layers),
-      ),
-      FloatingActionButton.small(
-        heroTag: 'orientation',
-        onPressed: () {
-          final land = MediaQuery.of(context).orientation == Orientation.landscape;
-          SystemChrome.setPreferredOrientations(land
-              ? [DeviceOrientation.portraitUp]
-              : [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
-        },
-        child: const Icon(Icons.screen_rotation),
-      ),
-      FloatingActionButton.small(
-        heroTag: 'download',
-        onPressed: _downloading ? _cancelDownload : _startDownload,
-        backgroundColor: _downloading ? Colors.red : null,
-        child: Icon(_downloading ? Icons.stop : Icons.download),
-      ),
-      FloatingActionButton.small(
-        heroTag: 'logs',
-        onPressed: () => setState(() => _showLogs = !_showLogs),
-        backgroundColor: _showLogs ? Colors.green : null,
-        child: const Icon(Icons.terminal),
-      ),
-      FloatingActionButton.small(
-        heroTag: 'coords',
-        onPressed: () => setState(() => _showCoordinates = !_showCoordinates),
-        backgroundColor: _showCoordinates ? Colors.blue : null,
-        child: const Icon(Icons.pin_drop),
-      ),
-      FloatingActionButton.small(
-        heroTag: 'tiles',
-        onPressed: _showTileSourceDialog,
-        child: const Icon(Icons.map),
-      ),
-      if (_showLogs) FloatingActionButton.small(
-        heroTag: 'debugSim',
-        onPressed: _toggleDebugSim,
-        backgroundColor: _debugSim ? Colors.purple : null,
-        child: Icon(_debugSim ? Icons.directions_walk : Icons.satellite_alt),
-      ),
-    ];
-    final spaced = _addSpacing(buttons, false);
-    return Positioned(
-      bottom: 0,
-      left: 0,
-      child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(mainAxisSize: MainAxisSize.min, children: spaced),
-        ),
-      ),
-    );
-  }
-
-  List<Widget> _addSpacing(List<Widget> items, bool horizontal) {
-    final result = <Widget>[];
-    for (int i = 0; i < items.length; i++) {
-      result.add(items[i]);
-      if (i < items.length - 1) result.add(horizontal ? const SizedBox(width: 6) : const SizedBox(height: 6));
-    }
-    return result;
-  }
   Widget _buildLoadedTrackEndpoints() {
     final pts = _loadedTrack!;
     final start = pts.first;
@@ -1040,7 +1909,11 @@ class _MapPageState extends State<MapPage> {
                 width: 14,
                 height: 14,
               ),
-              strokeText('起点  ${fmtDuration(0)}', fill: Colors.green, fontSize: 9),
+              strokeText(
+                '起点  ${fmtDuration(0)}',
+                fill: Colors.green,
+                fontSize: 9,
+              ),
             ],
           ),
         ),
@@ -1061,7 +1934,11 @@ class _MapPageState extends State<MapPage> {
                 width: 14,
                 height: 14,
               ),
-              strokeText('终点  ${fmtDistance(total)}', fill: Colors.red, fontSize: 9),
+              strokeText(
+                '终点  ${fmtDistance(total)}',
+                fill: Colors.red,
+                fontSize: 9,
+              ),
             ],
           ),
         ),
@@ -1101,11 +1978,13 @@ class _MapPageState extends State<MapPage> {
     while (lat <= bounds.north) {
       final distM = ((lat - oLat) * 111320.0).round().abs();
       final major = distM % (spacingM * 10).round() == 0;
-      lines.add(Polyline(
-        points: [LatLng(lat, bounds.west), LatLng(lat, bounds.east)],
-        color: Colors.white30,
-        strokeWidth: major ? 2.5 : 1.0,
-      ));
+      lines.add(
+        Polyline(
+          points: [LatLng(lat, bounds.west), LatLng(lat, bounds.east)],
+          color: Colors.white30,
+          strokeWidth: major ? 2.5 : 1.0,
+        ),
+      );
       lat += latDeg;
     }
 
@@ -1115,17 +1994,21 @@ class _MapPageState extends State<MapPage> {
     }
     lng += lngDeg;
     while (lng <= bounds.east) {
-      final distM = ((lng - oLng) * 111320.0 * math.cos(refLat * math.pi / 180)).round().abs();
+      final distM = ((lng - oLng) * 111320.0 * math.cos(refLat * math.pi / 180))
+          .round()
+          .abs();
       final major = distM % (spacingM * 10).round() == 0;
-      lines.add(Polyline(
-        points: [LatLng(bounds.south, lng), LatLng(bounds.north, lng)],
-        color: Colors.white30,
-        strokeWidth: major ? 2.5 : 1.0,
-      ));
+      lines.add(
+        Polyline(
+          points: [LatLng(bounds.south, lng), LatLng(bounds.north, lng)],
+          color: Colors.white30,
+          strokeWidth: major ? 2.5 : 1.0,
+        ),
+      );
       lng += lngDeg;
     }
 
-    return PolylineLayer(polylines: lines    );
+    return PolylineLayer(polylines: lines);
   }
 
   TileLayer _buildTileLayer() {
@@ -1138,72 +2021,137 @@ class _MapPageState extends State<MapPage> {
   }
 
   Widget _buildDownloadProgress() {
-    return Positioned(
-      top: 0,
-      left: 0,
-      right: 0,
-      child: SafeArea(
-        child: Container(
-          margin: const EdgeInsets.all(12),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          decoration: BoxDecoration(
-            color: Colors.black87,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Row(
+    final ratio = _downloadTotal > 0
+        ? _downloadProgress / _downloadTotal
+        : null;
+    final percent = ratio != null
+        ? '${(ratio * 100).toStringAsFixed(0)}%'
+        : '准备中';
+    return GlassPanel(
+      padding: const EdgeInsets.fromLTRB(12, 8, 4, 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
             children: [
-              const Icon(Icons.download, color: Colors.white70, size: 16),
-              const SizedBox(width: 8),
-              Text(
-                '${(_downloadProgress / _downloadTotal * 100).toStringAsFixed(0)}%',
-                style: const TextStyle(color: Colors.white, fontSize: 14, fontFamily: 'monospace'),
+              const Icon(
+                Icons.download_rounded,
+                size: 16,
+                color: NaviColors.primary,
               ),
               const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  '正在下载离线地图',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
+              ),
               Text(
-                '$_downloadProgress / $_downloadTotal',
-                style: const TextStyle(color: Colors.white54, fontSize: 12, fontFamily: 'monospace'),
+                percent,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: NaviColors.primary,
+                ),
+              ),
+              IconButton(
+                tooltip: '取消下载',
+                icon: const Icon(Icons.close_rounded, size: 18),
+                onPressed: _cancelDownload,
               ),
             ],
           ),
-        ),
+          const SizedBox(height: 4),
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: ratio,
+                minHeight: 4,
+                backgroundColor: NaviColors.divider,
+                color: NaviColors.primary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Row(
+              children: [
+                Text(
+                  '$_downloadProgress / $_downloadTotal 张',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    color: NaviColors.textDim,
+                  ),
+                ),
+                const Spacer(),
+                const Text(
+                  '当前视野 · 缩放级别附近',
+                  style: TextStyle(fontSize: 10.5, color: NaviColors.textFaint),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
 
   Widget _buildLoadedTrackBar() {
-    return Positioned(
-      top: 0,
-      left: 0,
-      right: 0,
-      child: SafeArea(
-        child: Container(
-          margin: const EdgeInsets.all(12),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(
-            color: Colors.purple.shade900,
-            borderRadius: BorderRadius.circular(10),
+    final dist = (_loadedTrack?.isNotEmpty ?? false)
+        ? _loadedTrack!.last.totalDistance
+        : 0.0;
+    return GlassPanel(
+      padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+      child: Row(
+        children: [
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              color: NaviColors.loadSoft,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: const Icon(
+              Icons.route_rounded,
+              size: 16,
+              color: NaviColors.load,
+            ),
           ),
-          child: Row(
-            children: [
-              const Icon(Icons.folder_open, color: Colors.white, size: 18),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  _loadedTrackName ?? '',
-                  style: const TextStyle(color: Colors.white, fontSize: 14),
-                  overflow: TextOverflow.ellipsis,
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  '已加载轨迹',
+                  style: TextStyle(fontSize: 10, color: NaviColors.textDim),
                 ),
-              ),
-              GestureDetector(
-                onTap: () => setState(() {
-                  _loadedTrack = null;
-                  _loadedTrackName = null;
-                }),
-                child: const Icon(Icons.close, color: Colors.white54, size: 18),
-              ),
-            ],
+                const SizedBox(height: 2),
+                Text(
+                  '${_loadedTrackName ?? ''} · ${fmtDistance(dist)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
+          IconButton(
+            tooltip: '移除轨迹',
+            icon: const Icon(Icons.close_rounded, size: 18),
+            onPressed: () => setState(() {
+              _loadedTrack = null;
+              _loadedTrackName = null;
+            }),
+          ),
+        ],
       ),
     );
   }
@@ -1230,22 +2178,26 @@ class _MapPageState extends State<MapPage> {
           continue;
         }
         final pt = t.point;
-        if (prevLabelPoint != null && _screenDistance(prevLabelPoint, pt) < 80 && i != pts.length - 1) {
+        if (prevLabelPoint != null &&
+            _screenDistance(prevLabelPoint, pt) < 80 &&
+            i != pts.length - 1) {
           prevIdx = i;
           continue;
         }
         final dur = fmtTime(t.time);
         final dist = fmtDistance(t.totalDistance);
-        labels.add(Marker(
-          point: pt,
-          width: 120,
-          height: 16,
-          child: strokeText(
-            '$dur  $dist',
-            fill: Colors.purpleAccent,
-            fontSize: 10,
+        labels.add(
+          Marker(
+            point: pt,
+            width: 120,
+            height: 16,
+            child: strokeText(
+              '$dur  $dist',
+              fill: Colors.purpleAccent,
+              fontSize: 10,
+            ),
           ),
-        ));
+        );
         prevIdx = i;
         prevLabelPoint = t.point;
       }
@@ -1253,107 +2205,346 @@ class _MapPageState extends State<MapPage> {
     return labels;
   }
 
-  void _showSavedTracksDialog() {
-    showModalBottomSheet(
-      context: context,
-      builder: (_) => Container(
-        constraints: const BoxConstraints(maxHeight: 400),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(12),
-              child: Row(
+  void _showSavedTracksSheet() {
+    showNaviSheet(
+      context,
+      title: '我的轨迹',
+      subtitle: _trackStorage.savedRecordings.isEmpty
+          ? null
+          : '${_trackStorage.savedRecordings.length} 条本地记录 · 点击载入地图',
+      child: StatefulBuilder(
+        builder: (sheetCtx, setSheet) {
+          final recs = _trackStorage.savedRecordings;
+          if (recs.isEmpty) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 28),
+              child: Column(
                 children: [
-                  const Text('保存的轨迹', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                  const Spacer(),
-                  Text('${_trackStorage.savedRecordings.length} 条'),
+                  const Icon(
+                    Icons.route_rounded,
+                    size: 40,
+                    color: NaviColors.textFaint,
+                  ),
+                  const SizedBox(height: 14),
+                  const Text(
+                    '还没有保存的轨迹',
+                    style: TextStyle(fontSize: 13, color: NaviColors.textDim),
+                  ),
+                  const SizedBox(height: 5),
+                  const Text(
+                    '开始记录后，轨迹会自动保存在本机',
+                    style: TextStyle(fontSize: 11, color: NaviColors.textFaint),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: NaviColors.danger,
+                      foregroundColor: Colors.white,
+                      minimumSize: const Size(0, 40),
+                    ),
+                    onPressed: () {
+                      Navigator.of(sheetCtx).pop();
+                      _startRecording();
+                    },
+                    icon: const Icon(
+                      Icons.fiber_manual_record_rounded,
+                      size: 16,
+                    ),
+                    label: const Text('开始记录'),
+                  ),
                 ],
               ),
-            ),
-            if (_trackStorage.savedRecordings.isEmpty)
-              const Padding(
-                padding: EdgeInsets.all(24),
-                child: Text('暂无保存的轨迹', style: TextStyle(color: Colors.grey)),
-              )
-            else
-              Flexible(
-                child: ListView.builder(
-                  itemCount: _trackStorage.savedRecordings.length,
-                  itemBuilder: (_, i) {
-                    final rec = _trackStorage.savedRecordings[i];
-                    final isLoaded = _loadedTrackName == rec.name;
-                    return ListTile(
-                      leading: Icon(
-                        Icons.route,
-                        color: isLoaded ? Colors.purpleAccent : null,
-                      ),
-                      title: Text(rec.name, style: TextStyle(fontWeight: isLoaded ? FontWeight.bold : null)),
-                      subtitle: Text('${rec.pointCount} 点  ${fmtDistance(rec.totalDistance)}'),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (isLoaded)
-                            IconButton(
-                              icon: const Icon(Icons.close, size: 20),
-                              onPressed: () {
-                                setState(() {
-                                  _loadedTrack = null;
-                                  _loadedTrackName = null;
-                                });
-                                Navigator.pop(context);
-                              },
-                            )
-                          else
-                            IconButton(
-                              icon: const Icon(Icons.download, size: 20),
-                              onPressed: () {
-                                _loadRecording(rec);
-                                Navigator.pop(context);
-                              },
-                            ),
-                          IconButton(
-                            icon: const Icon(Icons.delete_outline, size: 20),
-                            onPressed: () {
-                              _deleteRecording(rec);
-                              Navigator.pop(context);
-                            },
-                          ),
-                        ],
-                      ),
-                    );
+            );
+          }
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final rec in recs)
+                _TrackListTile(
+                  rec: rec,
+                  loaded: _loadedTrackName == rec.name,
+                  onTap: () {
+                    if (_loadedTrackName == rec.name) {
+                      setState(() {
+                        _loadedTrack = null;
+                        _loadedTrackName = null;
+                      });
+                      setSheet(() {});
+                      return;
+                    }
+                    Navigator.of(sheetCtx).pop();
+                    _loadRecording(rec);
+                  },
+                  onDelete: () async {
+                    await _deleteRecording(rec);
+                    setSheet(() {});
+                    if (mounted) setState(() {});
                   },
                 ),
-              ),
-          ],
-        ),
+            ],
+          );
+        },
       ),
     );
   }
 
-  void _showTileSourceDialog() {
-    int selected = _tileSourceIndex;
-    showDialog(
-      context: context,
-      builder: (_) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('地图源'),
-          content: Column(
+  String _sourceDescription(int index) {
+    switch (index) {
+      case 0:
+        return 'Esri World Imagery · 全球覆盖';
+      case 1:
+        return 'Esri Clarity · 高清影像';
+      case 2:
+        return '国内卫星影像 · 已校正 GCJ-02 偏移';
+      default:
+        return '';
+    }
+  }
+
+  void _showLayersSheet() {
+    showNaviSheet(
+      context,
+      title: '地图图层',
+      subtitle: '卫星影像源 · 当前 ${tileSources[_tileSourceIndex].$1}',
+      child: StatefulBuilder(
+        builder: (sheetCtx, setSheet) {
+          return Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               for (int i = 0; i < tileSources.length; i++)
-                ListTile(
-                  title: Text(tileSources[i].$1),
-                  leading: Icon(selected == i ? Icons.radio_button_checked : Icons.radio_button_unchecked),
-                  onTap: () {
-                    setDialogState(() => selected = i);
-                    _switchTileSource(i);
-                    Navigator.pop(ctx);
+                _SourceOption(
+                  name: tileSources[i].$1,
+                  description: _sourceDescription(i),
+                  selected: _tileSourceIndex == i,
+                  onTap: () async {
+                    Navigator.of(sheetCtx).pop();
+                    await _switchTileSource(i);
                   },
                 ),
+              const SizedBox(height: 14),
+              Container(height: 1, color: NaviColors.divider),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: NaviColors.primarySoft,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.offline_pin_rounded,
+                      size: 19,
+                      color: NaviColors.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '离线地图',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        SizedBox(height: 2),
+                        Text(
+                          '缓存当前视野及邻近缩放级别，无网络时仍可浏览',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: NaviColors.textDim,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 44,
+                child: FilledButton.icon(
+                  onPressed: _downloading
+                      ? null
+                      : () {
+                          Navigator.of(sheetCtx).pop();
+                          _startDownload();
+                        },
+                  icon: Icon(
+                    _downloading
+                        ? Icons.hourglass_top_rounded
+                        : Icons.download_rounded,
+                    size: 18,
+                  ),
+                  label: Text(_downloading ? '已有下载任务进行中' : '下载当前视野'),
+                ),
+              ),
             ],
-          ),
-        ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _toggleOrientation() {
+    final landscape =
+        MediaQuery.of(context).orientation == Orientation.landscape;
+    SystemChrome.setPreferredOrientations(
+      landscape
+          ? [DeviceOrientation.portraitUp]
+          : [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight],
+    );
+  }
+
+  void _showToolsSheet() {
+    showNaviSheet(
+      context,
+      title: '工具',
+      subtitle: '地图显示、离线缓存与记录辅助',
+      child: StatefulBuilder(
+        builder: (sheetCtx, setSheet) {
+          void apply(VoidCallback change, {bool closeAfter = false}) {
+            setState(change);
+            if (closeAfter) {
+              Navigator.of(sheetCtx).pop();
+            } else {
+              setSheet(() {});
+            }
+          }
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              GridView(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 4,
+                  mainAxisSpacing: 12,
+                  crossAxisSpacing: 6,
+                  mainAxisExtent: 88,
+                ),
+                children: [
+                  _ToolItem(
+                    icon: Icons.grid_on_rounded,
+                    label: '图廓网格',
+                    active: _cartographicMode,
+                    onTap: () => apply(() {
+                      _cartographicMode = !_cartographicMode;
+                      if (_cartographicMode &&
+                          _gridOrigin == null &&
+                          _located) {
+                        _gridOrigin = _center;
+                      }
+                    }),
+                  ),
+                  _ToolItem(
+                    icon: Icons.pin_drop_outlined,
+                    label: '坐标标注',
+                    active: _showCoordinates,
+                    onTap: () =>
+                        apply(() => _showCoordinates = !_showCoordinates),
+                  ),
+                  _ToolItem(
+                    icon: Icons.screen_rotation_rounded,
+                    label: '屏幕方向',
+                    onTap: _toggleOrientation,
+                  ),
+                  _ToolItem(
+                    icon: Icons.folder_open_rounded,
+                    label: '已存轨迹',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      _showSavedTracksSheet();
+                    },
+                  ),
+                  _ToolItem(
+                    icon: Icons.download_rounded,
+                    label: _downloading ? '取消下载' : '离线下载',
+                    active: _downloading,
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      if (_downloading) {
+                        _cancelDownload();
+                      } else {
+                        _startDownload();
+                      }
+                    },
+                  ),
+                  _ToolItem(
+                    icon: Icons.map_outlined,
+                    label: '地图图层',
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      _showLayersSheet();
+                    },
+                  ),
+                  _ToolItem(
+                    icon: Icons.terminal_rounded,
+                    label: '诊断日志',
+                    active: _showLogs,
+                    onTap: () =>
+                        apply(() => _showLogs = !_showLogs, closeAfter: true),
+                  ),
+                  _ToolItem(
+                    icon: Icons.navigation_rounded,
+                    label: '模拟轨迹',
+                    active: _debugSim,
+                    onTap: () => apply(_toggleDebugSim),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Container(height: 1, color: NaviColors.divider),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  const Icon(
+                    Icons.info_outline_rounded,
+                    size: 15,
+                    color: NaviColors.textFaint,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '影像数据来自 ${tileSources[_tileSourceIndex].$1}，离线缓存保存在本机。',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: NaviColors.textFaint,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (_savedWaypoints.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: NaviColors.danger,
+                      padding: EdgeInsets.zero,
+                      minimumSize: const Size(0, 36),
+                    ),
+                    onPressed: () => apply(() {
+                      _savedWaypoints.clear();
+                      _editingSavedSetIndex = -1;
+                      _editingSavedIndex = -1;
+                    }),
+                    icon: const Icon(Icons.layers_clear_rounded, size: 16),
+                    label: Text('清除 ${_savedWaypoints.length} 组已保存标点'),
+                  ),
+                ),
+              ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -1363,52 +2554,87 @@ class _MapPageState extends State<MapPage> {
       top: 0,
       left: 0,
       right: 0,
-      child: Container(
-        constraints: const BoxConstraints(maxHeight: 260),
-        decoration: const BoxDecoration(
-          color: Color(0xE5000000),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Padding(
-                  padding: EdgeInsets.only(left: 12),
-                  child: Text(
-                    'LOGS',
-                    style: TextStyle(
-                      color: Colors.greenAccent,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: GlassPanel(
+            padding: EdgeInsets.zero,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 8, 4, 0),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: const BoxDecoration(
+                            color: NaviColors.success,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        const Text(
+                          '诊断日志',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '${_logs.length}',
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            color: NaviColors.textFaint,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '清空',
+                          icon: const Icon(
+                            Icons.delete_sweep_rounded,
+                            size: 18,
+                          ),
+                          onPressed: () => setState(_logs.clear),
+                        ),
+                        IconButton(
+                          tooltip: '关闭',
+                          icon: const Icon(Icons.close_rounded, size: 18),
+                          onPressed: () => setState(() => _showLogs = false),
+                        ),
+                      ],
                     ),
                   ),
-                ),
-                IconButton(
-                  onPressed: () => setState(() => _showLogs = false),
-                  icon: const Icon(Icons.close, size: 18, color: Colors.white54),
-                ),
-              ],
-            ),
-            Flexible(
-              child: ListView.builder(
-                padding: const EdgeInsets.only(bottom: 80),
-                itemCount: _logs.length,
-                itemBuilder: (_, i) => Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 1),
-                  child: Text(
-                    _logs[i],
-                    style: TextStyle(
-                      color: _logs[i].contains('error') ? Colors.redAccent : Colors.white70,
-                      fontSize: 11,
-                      fontFamily: 'monospace',
+                  Flexible(
+                    child: ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+                      itemCount: _logs.length,
+                      itemBuilder: (_, i) => Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 1),
+                        child: Text(
+                          _logs[i],
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: _logs[i].contains('error')
+                                ? NaviColors.danger
+                                : NaviColors.textDim,
+                            fontSize: 10.5,
+                            height: 1.35,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                ),
+                ],
               ),
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -1419,7 +2645,11 @@ class _MapPageState extends State<MapPage> {
       child: Center(
         child: CustomPaint(
           size: const Size(40, 40),
-          painter: CrosshairPainter(color: _measuring ? Colors.yellow : Colors.white),
+          painter: CrosshairPainter(
+            color: _measuring
+                ? NaviColors.warn
+                : (_waypointMode ? NaviColors.primary : Colors.white),
+          ),
         ),
       ),
     );
@@ -1434,8 +2664,14 @@ class _MapPageState extends State<MapPage> {
       labels.add(strokeText('$lat  $lng', fill: Colors.white, fontSize: 10));
     }
     if (_waypointMode && _waypoints.isNotEmpty) {
-      final dist = _distanceCalc.as(LengthUnit.Meter, _waypoints.last.point, center);
-      labels.add(strokeText(fmtDistance(dist), fill: Colors.white70, fontSize: 10));
+      final dist = _distanceCalc.as(
+        LengthUnit.Meter,
+        _waypoints.last.point,
+        center,
+      );
+      labels.add(
+        strokeText(fmtDistance(dist), fill: Colors.white70, fontSize: 10),
+      );
     }
     if (labels.isEmpty) return const SizedBox.shrink();
     return IgnorePointer(
@@ -1456,7 +2692,10 @@ class _MapPageState extends State<MapPage> {
         bestIdx = i;
       }
     }
-    final mPerPixel = 156543.0 * math.cos(tap.latitude * math.pi / 180) / math.pow(2.0, _mapController.camera.zoom);
+    final mPerPixel =
+        156543.0 *
+        math.cos(tap.latitude * math.pi / 180) /
+        math.pow(2.0, _mapController.camera.zoom);
     if (bestDist < 30 * mPerPixel && bestIdx >= 0) {
       setState(() => _measurements.removeAt(bestIdx));
     }
@@ -1473,7 +2712,10 @@ class _MapPageState extends State<MapPage> {
     final aby = by - ay;
     final apx = px - ax;
     final apy = py - ay;
-    final t = ((apx * abx + apy * aby) / (abx * abx + aby * aby)).clamp(0.0, 1.0);
+    final t = ((apx * abx + apy * aby) / (abx * abx + aby * aby)).clamp(
+      0.0,
+      1.0,
+    );
     final cx = ax + t * abx;
     final cy = ay + t * aby;
     final dx = px - cx;
@@ -1484,7 +2726,9 @@ class _MapPageState extends State<MapPage> {
 
   Widget _buildDrawArrowPolyline() {
     final center = _mapController.camera.center;
-    return PolylineLayer(polylines: _arrowPolylines(_measureStart!, center, Colors.yellow));
+    return PolylineLayer(
+      polylines: _arrowPolylines(_measureStart!, center, Colors.yellow),
+    );
   }
 
   List<Marker> _buildDrawArrowLabels() {
@@ -1521,7 +2765,8 @@ class _MapPageState extends State<MapPage> {
     final direction = bearingToCardinal(az);
     final angleRad = bearing * math.pi / 180;
     final cosLat = math.cos(to.latitude * math.pi / 180);
-    final mPerPixel = 156543.0 * cosLat / math.pow(2.0, _mapController.camera.zoom);
+    final mPerPixel =
+        156543.0 * cosLat / math.pow(2.0, _mapController.camera.zoom);
     final backM = 40.0 * mPerPixel;
     final perpM = 20.0 * mPerPixel;
 
@@ -1573,7 +2818,11 @@ class _MapPageState extends State<MapPage> {
   double _waypointTotalDistance() {
     double d = 0;
     for (int i = 1; i < _waypoints.length; i++) {
-      d += _distanceCalc.as(LengthUnit.Meter, _waypoints[i - 1].point, _waypoints[i].point);
+      d += _distanceCalc.as(
+        LengthUnit.Meter,
+        _waypoints[i - 1].point,
+        _waypoints[i].point,
+      );
     }
     return d;
   }
@@ -1594,12 +2843,14 @@ class _MapPageState extends State<MapPage> {
   Widget _buildWaypointLines() {
     final lines = <Polyline>[];
     for (int i = 1; i < _waypoints.length; i++) {
-      lines.add(Polyline(
-        points: [_waypoints[i - 1].point, _waypoints[i].point],
-        color: i.isOdd ? Colors.orange : Colors.deepOrange,
-        strokeWidth: 3,
-        pattern: StrokePattern.dotted(),
-      ));
+      lines.add(
+        Polyline(
+          points: [_waypoints[i - 1].point, _waypoints[i].point],
+          color: i.isOdd ? Colors.orange : Colors.deepOrange,
+          strokeWidth: 3,
+          pattern: StrokePattern.dotted(),
+        ),
+      );
     }
     return PolylineLayer(polylines: lines);
   }
@@ -1626,8 +2877,12 @@ class _MapPageState extends State<MapPage> {
     for (int i = 0; i < _waypoints.length; i++) {
       final wp = _waypoints[i];
       final p = wp.point;
-      if (i > 0) cum += _distanceCalc.as(LengthUnit.Meter, _waypoints[i - 1].point, p);
-      if (prevShown != null && _screenDistance(prevShown, p) < 28 && i != _waypoints.length - 1) {
+      if (i > 0) {
+        cum += _distanceCalc.as(LengthUnit.Meter, _waypoints[i - 1].point, p);
+      }
+      if (prevShown != null &&
+          _screenDistance(prevShown, p) < 28 &&
+          i != _waypoints.length - 1) {
         continue;
       }
       prevShown = p;
@@ -1635,58 +2890,70 @@ class _MapPageState extends State<MapPage> {
       final lng = toDms(p.longitude, isLat: false);
       final color = i == 0 ? Colors.green : Colors.orange;
       final name = wp.name;
-      markers.add(Marker(
-        point: p,
-        width: 200,
-        height: 24,
-        child: GestureDetector(
-          onTap: () => setState(() => _editingWaypointIndex = i),
-          child: Stack(
-            clipBehavior: Clip.none,
-            alignment: Alignment.topCenter,
-            children: [
-              if (name.isNotEmpty)
-                Positioned(
-                  top: -16,
-                  left: 0,
-                  right: 0,
-                  child: strokeText(name, fill: Colors.white, fontSize: 12),
-                ),
-              Container(
-                decoration: BoxDecoration(
-                  color: color,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white, width: 2),
-                  boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 3)],
-                ),
-                width: 24,
-                height: 24,
-                child: Center(
-                  child: Text(
-                    '${i + 1}',
-                    style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+      markers.add(
+        Marker(
+          point: p,
+          width: 200,
+          height: 24,
+          child: GestureDetector(
+            onTap: () => setState(() => _editingWaypointIndex = i),
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.topCenter,
+              children: [
+                if (name.isNotEmpty)
+                  Positioned(
+                    top: -16,
+                    left: 0,
+                    right: 0,
+                    child: strokeText(name, fill: Colors.white, fontSize: 12),
+                  ),
+                Container(
+                  decoration: BoxDecoration(
+                    color: color,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 2),
+                    boxShadow: const [
+                      BoxShadow(color: Colors.black26, blurRadius: 3),
+                    ],
+                  ),
+                  width: 24,
+                  height: 24,
+                  child: Center(
+                    child: Text(
+                      '${i + 1}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
                   ),
                 ),
-              ),
-              Positioned(
-                top: 28,
-                left: 0,
-                right: 0,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_showCoordinates) ...[
-                      strokeText(lat, fill: color, fontSize: 9),
-                      strokeText(lng, fill: color, fontSize: 9),
+                Positioned(
+                  top: 28,
+                  left: 0,
+                  right: 0,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_showCoordinates) ...[
+                        strokeText(lat, fill: color, fontSize: 9),
+                        strokeText(lng, fill: color, fontSize: 9),
+                      ],
+                      strokeText(
+                        fmtDistance(cum),
+                        fill: Colors.white70,
+                        fontSize: 9,
+                      ),
                     ],
-                    strokeText(fmtDistance(cum), fill: Colors.white70, fontSize: 9),
-                  ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
-      ));
+      );
     }
     return MarkerLayer(markers: markers);
   }
@@ -1709,14 +2976,16 @@ class _MapPageState extends State<MapPage> {
         (p1.longitude + p2.longitude) / 2,
       );
 
-      labels.add(Marker(
-        point: mid,
-        width: 120,
-        height: 16,
-        child: strokeText(
-          '${fmtDistance(dist)}  ${az.toStringAsFixed(1)}°${direction.isNotEmpty ? " $direction" : ""}',
+      labels.add(
+        Marker(
+          point: mid,
+          width: 120,
+          height: 16,
+          child: strokeText(
+            '${fmtDistance(dist)}  ${az.toStringAsFixed(1)}°${direction.isNotEmpty ? " $direction" : ""}',
+          ),
         ),
-      ));
+      );
     }
     return labels;
   }
@@ -1725,12 +2994,14 @@ class _MapPageState extends State<MapPage> {
     final pts = _savedWaypoints[si];
     final lines = <Polyline>[];
     for (int i = 1; i < pts.length; i++) {
-      lines.add(Polyline(
-        points: [pts[i - 1].point, pts[i].point],
-        color: Colors.tealAccent,
-        strokeWidth: 3,
-        pattern: StrokePattern.dotted(),
-      ));
+      lines.add(
+        Polyline(
+          points: [pts[i - 1].point, pts[i].point],
+          color: Colors.tealAccent,
+          strokeWidth: 3,
+          pattern: StrokePattern.dotted(),
+        ),
+      );
     }
     return PolylineLayer(polylines: lines);
   }
@@ -1744,67 +3015,85 @@ class _MapPageState extends State<MapPage> {
       final wp = pts[i];
       final p = wp.point;
       if (i > 0) cum += _distanceCalc.as(LengthUnit.Meter, pts[i - 1].point, p);
-      if (prevShown != null && _screenDistance(prevShown, p) < 28 && i != pts.length - 1) {
+      if (prevShown != null &&
+          _screenDistance(prevShown, p) < 28 &&
+          i != pts.length - 1) {
         continue;
       }
       prevShown = p;
       final lat = toDms(p.latitude, isLat: true);
       final lng = toDms(p.longitude, isLat: false);
-      markers.add(Marker(
-        point: p,
-        width: 200,
-        height: 24,
-        child: GestureDetector(
-          onTap: () => setState(() {
-            _editingSavedSetIndex = si;
-            _editingSavedIndex = i;
-          }),
-          child: Stack(
-          clipBehavior: Clip.none,
-          alignment: Alignment.topCenter,
-          children: [
-            if (wp.name.isNotEmpty)
-              Positioned(
-                top: -16,
-                left: 0,
-                right: 0,
-                child: strokeText(wp.name, fill: Colors.white, fontSize: 12),
-              ),
-            Container(
-              decoration: BoxDecoration(
-                color: Colors.teal,
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 2),
-                boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 3)],
-              ),
-              width: 24,
-              height: 24,
-              child: Center(
-                child: Text(
-                  '${i + 1}',
-                  style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+      markers.add(
+        Marker(
+          point: p,
+          width: 200,
+          height: 24,
+          child: GestureDetector(
+            onTap: () => setState(() {
+              _editingSavedSetIndex = si;
+              _editingSavedIndex = i;
+            }),
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.topCenter,
+              children: [
+                if (wp.name.isNotEmpty)
+                  Positioned(
+                    top: -16,
+                    left: 0,
+                    right: 0,
+                    child: strokeText(
+                      wp.name,
+                      fill: Colors.white,
+                      fontSize: 12,
+                    ),
+                  ),
+                Container(
+                  decoration: BoxDecoration(
+                    color: Colors.teal,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 2),
+                    boxShadow: const [
+                      BoxShadow(color: Colors.black26, blurRadius: 3),
+                    ],
+                  ),
+                  width: 24,
+                  height: 24,
+                  child: Center(
+                    child: Text(
+                      '${i + 1}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
                 ),
-              ),
+                Positioned(
+                  top: 28,
+                  left: 0,
+                  right: 0,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_showCoordinates) ...[
+                        strokeText(lat, fill: Colors.teal, fontSize: 9),
+                        strokeText(lng, fill: Colors.teal, fontSize: 9),
+                      ],
+                      strokeText(
+                        fmtDistance(cum),
+                        fill: Colors.white70,
+                        fontSize: 9,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            Positioned(
-              top: 28,
-              left: 0,
-              right: 0,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (_showCoordinates) ...[
-                    strokeText(lat, fill: Colors.teal, fontSize: 9),
-                    strokeText(lng, fill: Colors.teal, fontSize: 9),
-                  ],
-                  strokeText(fmtDistance(cum), fill: Colors.white70, fontSize: 9),
-                ],
-              ),
-            ),
-          ],
+          ),
         ),
-        ),
-      ));
+      );
     }
     return MarkerLayer(markers: markers);
   }
@@ -1826,14 +3115,16 @@ class _MapPageState extends State<MapPage> {
         (p1.latitude + p2.latitude) / 2,
         (p1.longitude + p2.longitude) / 2,
       );
-      labels.add(Marker(
-        point: mid,
-        width: 120,
-        height: 16,
-        child: strokeText(
-          '${fmtDistance(dist)}  ${az.toStringAsFixed(1)}°${direction.isNotEmpty ? " $direction" : ""}',
+      labels.add(
+        Marker(
+          point: mid,
+          width: 120,
+          height: 16,
+          child: strokeText(
+            '${fmtDistance(dist)}  ${az.toStringAsFixed(1)}°${direction.isNotEmpty ? " $direction" : ""}',
+          ),
         ),
-      ));
+      );
     }
     return labels;
   }
@@ -1843,7 +3134,7 @@ class _MapPageState extends State<MapPage> {
     final lng = toDms(_center.longitude, isLat: false);
     final hasHeading = _heading >= 0;
     final headingRad = _heading * math.pi / 180;
-    const triDist = 12.0;
+    const triDist = 18.0;
     final triDx = triDist * math.sin(headingRad);
     final triDy = -triDist * math.cos(headingRad);
 
@@ -1851,28 +3142,55 @@ class _MapPageState extends State<MapPage> {
       markers: [
         Marker(
           point: _center,
-          width: 220,
-          height: 100,
+          width: 240,
+          height: 110,
           child: Stack(
             clipBehavior: Clip.none,
             children: [
               Center(
                 child: Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: NaviColors.primary.withValues(alpha: 0.16),
+                    border: Border.all(
+                      color: NaviColors.primary.withValues(alpha: 0.35),
+                    ),
+                  ),
+                ),
+              ),
+              Center(
+                child: Container(
+                  width: 24,
+                  height: 24,
                   decoration: const BoxDecoration(
                     shape: BoxShape.circle,
-                    color: Colors.blueAccent,
+                    color: Colors.white,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Color(0x66000000),
+                        blurRadius: 8,
+                        offset: Offset(0, 2),
+                      ),
+                    ],
                   ),
-                  width: 16,
-                  height: 16,
-                  child: const Center(
-                    child: Icon(Icons.circle, size: 8, color: Colors.white),
+                  child: Center(
+                    child: Container(
+                      width: 16,
+                      height: 16,
+                      decoration: const BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: NaviColors.primary,
+                      ),
+                    ),
                   ),
                 ),
               ),
               if (hasHeading)
                 Positioned(
-                  left: 110 + triDx - 6,
-                  top: 50 + triDy - 8,
+                  left: 120 + triDx - 6,
+                  top: 55 + triDy - 9,
                   child: Transform.rotate(
                     angle: headingRad,
                     child: CustomPaint(
@@ -1883,26 +3201,26 @@ class _MapPageState extends State<MapPage> {
                 ),
               if (_showCoordinates)
                 Positioned(
-                  top: 72,
+                  top: 82,
                   left: 0,
                   right: 0,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      strokeText(lat, fill: Colors.blueAccent, fontSize: 11),
-                      strokeText(lng, fill: Colors.blueAccent, fontSize: 11),
+                      strokeText(lat, fill: NaviColors.primary, fontSize: 11),
+                      strokeText(lng, fill: NaviColors.primary, fontSize: 11),
                     ],
                   ),
                 ),
               if (hasHeading)
                 Positioned(
-                  top: 0,
+                  top: 2,
                   left: 0,
                   right: 0,
                   child: Center(
                     child: strokeText(
                       '${_heading.toStringAsFixed(0).padLeft(3, '0')} ${bearingToCardinal(_heading)}',
-                      fill: Colors.blueAccent,
+                      fill: NaviColors.primary,
                       fontSize: 10,
                     ),
                   ),
@@ -1915,3 +3233,322 @@ class _MapPageState extends State<MapPage> {
   }
 }
 
+class _BottomNavItem extends StatelessWidget {
+  const _BottomNavItem({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.color,
+    this.labelColor,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final Color? color;
+  final Color? labelColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final tint = color ?? NaviColors.text;
+    return Expanded(
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 22, color: tint),
+                const SizedBox(height: 4),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: labelColor ?? color ?? NaviColors.textDim,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TrackListTile extends StatelessWidget {
+  const _TrackListTile({
+    required this.rec,
+    required this.loaded,
+    required this.onTap,
+    required this.onDelete,
+  });
+
+  final SavedRecording rec;
+  final bool loaded;
+  final VoidCallback onTap;
+  final Future<void> Function() onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: NaviColors.surfaceAlt,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: loaded
+              ? NaviColors.primary.withValues(alpha: 0.5)
+              : NaviColors.divider,
+        ),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+            child: Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: NaviColors.loadSoft,
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Icon(
+                    loaded ? Icons.check_circle_rounded : Icons.route_rounded,
+                    size: 19,
+                    color: NaviColors.load,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        rec.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '${rec.pointCount} 个点 · ${fmtDistance(rec.totalDistance)}'
+                        '${loaded ? ' · 已显示在地图' : ''}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: NaviColors.textDim,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '删除',
+                  icon: const Icon(Icons.delete_outline_rounded, size: 19),
+                  onPressed: () => onDelete(),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SourceOption extends StatelessWidget {
+  const _SourceOption({
+    required this.name,
+    required this.description,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String name;
+  final String description;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: NaviColors.surfaceAlt,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: selected
+              ? NaviColors.primary.withValues(alpha: 0.6)
+              : NaviColors.divider,
+        ),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: selected
+                        ? NaviColors.primarySoft
+                        : NaviColors.divider,
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Icon(
+                    Icons.satellite_alt_rounded,
+                    size: 19,
+                    color: selected ? NaviColors.primary : NaviColors.textDim,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        name,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        description,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: NaviColors.textDim,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  selected
+                      ? Icons.check_circle_rounded
+                      : Icons.radio_button_unchecked_rounded,
+                  size: 20,
+                  color: selected ? NaviColors.primary : NaviColors.textFaint,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ToolItem extends StatelessWidget {
+  const _ToolItem({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 46,
+              height: 46,
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: active
+                            ? NaviColors.primarySoft
+                            : NaviColors.surfaceAlt,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: active
+                              ? NaviColors.primary.withValues(alpha: 0.5)
+                              : NaviColors.divider,
+                        ),
+                      ),
+                      child: Icon(
+                        icon,
+                        size: 21,
+                        color: active ? NaviColors.primary : NaviColors.text,
+                      ),
+                    ),
+                  ),
+                  if (active)
+                    Positioned(
+                      top: 3,
+                      right: 3,
+                      child: Container(
+                        width: 13,
+                        height: 13,
+                        decoration: BoxDecoration(
+                          color: NaviColors.primary,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: NaviColors.surface,
+                            width: 1.5,
+                          ),
+                        ),
+                        child: const Icon(
+                          Icons.check_rounded,
+                          size: 8,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 7),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                color: active ? NaviColors.text : NaviColors.textDim,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
